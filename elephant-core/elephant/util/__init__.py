@@ -140,6 +140,65 @@ def reflect_pad(data, margins, out=None):
     return out
 
 
+def fill_zero_background(data, quantile=0.25, max_samples=1_000_000, seed=0):
+    """Replace zero-valued voxels with background noise, in place.
+
+    Fused or registered stacks are often padded with exact zeros outside the
+    imaged region. That padding is unlike anything the model sees in
+    training: it is never labelled, training crops are centred on annotated
+    spots, and it has no variance at all. On a mostly padded patch the
+    GroupNorm layers, whose statistics are taken over the whole patch, then
+    divide by a near-zero standard deviation and turn tiny differences (the
+    edge of the data, zero padding of the convolutions) into activations of
+    order one, which come out as spurious detections in the black region and
+    along its border.
+
+    The zeros are replaced with values drawn from the darkest `quantile` of
+    the non-zero voxels, so the padding looks like empty background with
+    noise instead of a flat black area with a sharp edge. The draw uses a
+    fixed seed, so the same image gives the same result every time.
+
+    Nothing is changed when there are no zeros, when every voxel is zero,
+    when the image holds negative values (a zero is then not the floor of
+    the data and need not be padding), or when the darkest `quantile` of the
+    non-zero voxels is not below their median (no noisy background to draw
+    from, as in a noise-free image of objects on a true zero background).
+
+    Parameters
+    ----------
+    data : ndarray
+        Raw (not normalised) float image. Modified in place.
+    quantile : float
+        Fraction of the darkest non-zero voxels to draw the fill values from.
+    max_samples : int
+        At most this many voxels are read to estimate the background.
+    seed : int
+        Seed of the random draw.
+    """
+    mask = data == 0
+    n_fill = int(np.count_nonzero(mask))
+    if n_fill == 0 or n_fill == data.size:
+        return data
+    if data.min() < 0:
+        return data
+    rng = np.random.default_rng(seed)
+    flat = data.reshape(-1)
+    if max_samples < flat.size:
+        flat = flat[rng.integers(0, flat.size, max_samples)]
+    values = flat[flat != 0]
+    if values.size < 1000:
+        # almost everything is zero: the subsample holds too few data voxels
+        values = data[~mask]
+    level = np.quantile(values, quantile)
+    if np.median(values) <= level:
+        # The non-zero voxels have no dark tail to call background, e.g. a
+        # noise-free image of objects on a true zero background. Filling would
+        # paint the background at object intensity.
+        return data
+    data[mask] = rng.choice(values[values <= level], n_fill)
+    return data
+
+
 def get_device():
     """check if we have a gpu"""
     if torch.cuda.is_available():

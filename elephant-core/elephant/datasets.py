@@ -42,6 +42,7 @@ if os.environ.get('CTC') != '1':
 
 from elephant.logging import logger
 from elephant.util import LRUCacheDict
+from elephant.util import fill_zero_background
 from elephant.util import normalize_zero_one
 from elephant.util import RUN_ON_FLASK
 from elephant.redis_util import get_state
@@ -58,6 +59,10 @@ if os.environ.get('ELEPHANT_PROFILE') is None:
 
 
 def _load_image(img, use_median=False, img_size=None):
+    # Before the median correction: with large zero-padded areas the global
+    # median is 0 and the per-slice shift would put the padding at different
+    # levels in different slices.
+    img = fill_zero_background(img)
     if use_median and img.ndim == 3:
         global_median = np.median(img)
         for z in range(img.shape[0]):
@@ -100,7 +105,8 @@ def _crop_origin(centre, crop_size, img_size):
 # The naming scheme of the image cache files (_get_memmap_or_load). Raise it
 # whenever what a cache file holds changes, so files written before are not
 # read back as if they held the new thing.
-MEMMAP_VERSION = 2
+# 3: zero padding is filled with background noise (fill_zero_background).
+MEMMAP_VERSION = 3
 
 
 def _get_memmap_or_load(za,

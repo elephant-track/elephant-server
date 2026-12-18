@@ -29,7 +29,9 @@ import torch
 
 from elephant.models import FlowResNet
 from elephant.models import UNet
+from elephant.models import GroupNorm
 from elephant.models import set_conv_padding
+from elephant.models import set_variance_floor
 
 
 def weight_init(m):
@@ -420,3 +422,75 @@ def test_set_conv_padding_reflect_where_an_axis_is_pooled_to_one_voxel():
 def test_set_conv_padding_rejects_an_unknown_mode():
     with pytest.raises(ValueError):
         set_conv_padding(UNet.three_class_segmentation(), 'circle')
+
+
+def _plain_copy(gn):
+    plain = torch.nn.GroupNorm(gn.num_groups, gn.num_channels)
+    plain.load_state_dict({'weight': gn.weight, 'bias': gn.bias})
+    return plain
+
+
+def test_group_norm_is_plain_group_norm_without_a_floor():
+    torch.manual_seed(0)
+    gn = GroupNorm(4, 16)
+    torch.nn.init.normal_(gn.weight)
+    torch.nn.init.normal_(gn.bias)
+    plain = _plain_copy(gn)
+    x = torch.randn(2, 16, 8, 8)
+    assert torch.allclose(gn(x), plain(x))          # training
+    gn.eval()
+    assert torch.allclose(gn(x), plain(x))          # no floor set
+    gn.variance_floor = 1.0
+    gn2 = GroupNorm(4, 16).eval()                    # floor, but no stats
+    gn2.variance_floor = 1.0
+    assert torch.allclose(gn2(x), torch.nn.GroupNorm(4, 16)(x))
+
+
+def test_group_norm_records_the_variance_seen_in_training():
+    gn = GroupNorm(2, 4, momentum=0.5)
+    a = torch.randn(3, 4, 16, 16)
+    b = 3 * torch.randn(3, 4, 16, 16)
+
+    def group_var(x):
+        return x.reshape(3, 2, -1).var(-1, unbiased=False).mean(0)
+    gn(a)
+    assert torch.allclose(gn.running_var, group_var(a))
+    gn(b)
+    assert torch.allclose(gn.running_var, (group_var(a) + group_var(b)) / 2)
+    assert int(gn.num_batches_tracked) == 2
+    gn.eval()
+    gn(b)                                            # prediction records nothing
+    assert int(gn.num_batches_tracked) == 2
+
+
+def test_group_norm_floor_stops_stretching_a_flat_patch():
+    torch.manual_seed(0)
+    gn = GroupNorm(4, 16)
+    bright = torch.randn(1, 16, 32, 32)
+    gn(bright)                                       # training statistics
+    gn.eval()
+    gn.variance_floor = 1.0
+    plain = _plain_copy(gn)
+    # a patch with the variance seen in training is normalised as before
+    assert torch.allclose(gn(bright), plain(bright), atol=1e-5)
+    # a nearly flat patch is no longer stretched to unit variance
+    dark = 0.01 * torch.randn(1, 16, 32, 32)
+    assert 0.9 < plain(dark).std() < 1.1
+    assert gn(dark).std() < 0.05
+
+
+def test_a_model_saved_without_statistics_still_loads():
+    old = UNet.three_class_segmentation().state_dict()
+    for k in [k for k in old if k.endswith(('running_var', 'num_batches_tracked'))]:
+        del old[k]
+    model = UNet.three_class_segmentation(state_dict=old, is_eval=True)
+    assert not set_variance_floor(model, 1.0)
+    trained = UNet.three_class_segmentation()
+    trained(torch.rand(1, 1, 16, 32, 32), torch.tensor([[True] * 4]))
+    assert set_variance_floor(
+        UNet.three_class_segmentation(state_dict=trained.state_dict()), 1.0)
+
+
+def test_set_variance_floor_rejects_a_negative_alpha():
+    with pytest.raises(ValueError):
+        set_variance_floor(UNet.three_class_segmentation(), -1)

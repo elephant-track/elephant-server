@@ -67,6 +67,7 @@ from elephant.losses import SegmentationLoss
 from elephant.models import FlowResNet
 from elephant.models import UNet
 from elephant.models import set_conv_padding
+from elephant.models import set_variance_floor
 from elephant.redis_util import get_state
 from elephant.redis_util import redis_client
 from elephant.redis_util import REDIS_KEY_LR
@@ -1208,6 +1209,7 @@ def detect_spots(
     input_size=None,
     pad_margin=None,
     conv_padding="reflect",
+    variance_floor=1.0,
 ):
     """
     pad_margin: margin (Z, Y, X or Y, X) mirrored around the image before the
@@ -1227,6 +1229,11 @@ def detect_spots(
         default), 'replicate' or 'zeros' (as in training; see
         set_conv_padding). Another way to keep the zero padding away from
         the image edge, at no extra cost.
+    variance_floor: alpha of the GroupNorm variance floor (see
+        models.GroupNorm): a patch holding nothing but dark background is
+        no longer stretched to the contrast of a cell. 0 turns it off; a
+        model trained before the statistics were recorded is predicted
+        without it until it is trained again.
     """
     use_median = use_median and is_3d
     n_dims = 2 + is_3d
@@ -1305,8 +1312,16 @@ def detect_spots(
             scales=scales,
             cache_maxbytes=cache_maxbytes,
         )
+        has_stats = True
         for model in models:
             set_conv_padding(model, conv_padding)
+            has_stats &= set_variance_floor(model, variance_floor)
+        if 0 < variance_floor and not has_stats:
+            logger().info(
+                "the model has no GroupNorm statistics yet (trained before "
+                "they were recorded): predicting without the variance floor "
+                "until it is trained again"
+            )
         if pad_margin == "auto":
             pad_margin = UNet.receptive_field_radius(keep_axials, is_3d)
         img_input, unpad = _pad_for_prediction(

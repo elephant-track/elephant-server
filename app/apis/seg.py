@@ -198,7 +198,7 @@ def detect_spots_task(
     batch_size=1,
     input_size=None,
     pad_margin=None,
-    conv_padding="zeros",
+    conv_padding="reflect",
 ):
     """
     Detect spots at the specified timepoint.

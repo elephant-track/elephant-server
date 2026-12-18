@@ -1207,7 +1207,7 @@ def detect_spots(
     batch_size=1,
     input_size=None,
     pad_margin=None,
-    conv_padding="zeros",
+    conv_padding="reflect",
 ):
     """
     pad_margin: margin (Z, Y, X or Y, X) mirrored around the image before the
@@ -1223,10 +1223,10 @@ def detect_spots(
         (UNet.receptive_field_radius, which follows keep_axials), so no
         voxel of the image reaches the zero padding; None or zeros turn it
         off. It costs the prediction of the margin.
-    conv_padding: how the convolutions pad at the edges, 'zeros' (as in
-        training), 'reflect' or 'replicate' (see set_conv_padding). Another
-        way to keep the zero padding away from the image edge, at no extra
-        cost.
+    conv_padding: how the convolutions pad at the edges, 'reflect' (the
+        default), 'replicate' or 'zeros' (as in training; see
+        set_conv_padding). Another way to keep the zero padding away from
+        the image edge, at no extra cost.
     """
     use_median = use_median and is_3d
     n_dims = 2 + is_3d

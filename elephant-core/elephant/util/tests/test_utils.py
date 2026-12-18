@@ -27,6 +27,7 @@
 import numpy as np
 import torch
 
+from elephant.util import fill_zero_background
 from elephant.util import get_device
 from elephant.util import get_next_multiple
 from elephant.util import get_pad_size
@@ -50,3 +51,58 @@ def test_normalize_zero_one():
 
 def test_get_device():
     assert get_device() in (torch.device("cpu"), torch.device("cuda"))
+
+
+def _padded_image():
+    rng = np.random.default_rng(1)
+    data = rng.normal(100, 5, (8, 64, 64)).astype("float32")
+    data[:, :, 40:] = 0  # zero padding outside the imaged region
+    return data
+
+
+def test_fill_zero_background_fills_padding_with_background():
+    data = _padded_image()
+    background = data[:, :, :40].copy()
+    fill_zero_background(data)
+    assert not (data == 0).any()
+    filled = data[:, :, 40:]
+    # at the level of the background, not of the black padding ...
+    assert background.min() <= filled.min()
+    assert filled.max() <= np.quantile(background, 0.25)
+    # ... and not flat
+    assert 0 < filled.std()
+    # the imaged region is untouched
+    np.testing.assert_array_equal(data[:, :, :40], background)
+
+
+def test_fill_zero_background_is_deterministic():
+    a = fill_zero_background(_padded_image())
+    b = fill_zero_background(_padded_image())
+    np.testing.assert_array_equal(a, b)
+
+
+def test_fill_zero_background_subsamples_large_images():
+    data = _padded_image()
+    fill_zero_background(data, max_samples=2000)
+    assert not (data == 0).any()
+
+
+def test_fill_zero_background_leaves_other_images_alone():
+    no_zero = np.arange(1, 11, dtype="float32")
+    np.testing.assert_array_equal(
+        fill_zero_background(no_zero.copy()), no_zero)
+    all_zero = np.zeros(10, dtype="float32")
+    np.testing.assert_array_equal(
+        fill_zero_background(all_zero.copy()), all_zero)
+    # zero is not the floor of the data, so it need not be padding
+    signed = np.array([-2, -1, 0, 1, 2], dtype="float32")
+    np.testing.assert_array_equal(
+        fill_zero_background(signed.copy()), signed)
+
+
+def test_fill_zero_background_keeps_a_true_zero_background():
+    # objects of one intensity on zero: no background to draw from
+    data = np.zeros((64, 64), dtype="float32")
+    data[10:20, 10:20] = 1000
+    data[40:50, 30:40] = 1000
+    np.testing.assert_array_equal(fill_zero_background(data.copy()), data)

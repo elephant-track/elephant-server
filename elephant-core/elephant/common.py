@@ -59,6 +59,7 @@ from elephant.datasets import get_inputs_at
 from elephant.datasets import FlowDatasetZarr
 from elephant.datasets import SegmentationDatasetZarr
 from elephant.datasets import DatasetPrediction
+from elephant.datasets import _load_image
 from elephant.logging import publish_mq
 from elephant.logging import logger
 from elephant.losses import AutoencoderLoss
@@ -1255,13 +1256,8 @@ def detect_spots(
             if img_input.ndim == 3:  # Z
                 slices = (slice(crop_box[0], crop_box[0] + crop_box[3]),) + slices
             img_input = img_input[slices]
-        if use_median:
-            global_median = np.median(img_input)
-            for z in range(img_input.shape[0]):
-                slice_median = np.median(img_input[z])
-                if 0 < slice_median:
-                    img_input[z] -= slice_median - global_median
-        img_input = normalize_zero_one(img_input)
+        # the same preprocessing as the zarr input (get_input_at)
+        img_input = _load_image(img_input, use_median=use_median)
         if any(factor != 1 for factor in resize_factor):
             target_size = [
                 int(dim * factor) for dim, factor in zip(img_input.shape, resize_factor)
@@ -1543,7 +1539,7 @@ def spots_with_flow(
     if tiff_input is not None:
         img_input = np.array(
             [
-                normalize_zero_one(skimage.io.imread(f).astype("float32"))
+                _load_image(skimage.io.imread(f).astype("float32"))
                 for f in tiff_input
             ]
         )

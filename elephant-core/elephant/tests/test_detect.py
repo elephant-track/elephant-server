@@ -100,3 +100,10 @@ def test_detect_spots_with_and_without_margin(model_path, tiff_input,
         x, y, z = spot['pos']
         assert 0 <= z < 8 and 0 <= y < 32 and 0 <= x < 32
     assert not list(memmap_dir.glob('_prediction*'))
+
+
+def test_prediction_reflects_at_the_edges_by_default():
+    from elephant.config import SegmentationEvalConfig
+    assert SegmentationEvalConfig({}).conv_padding == 'reflect'
+    assert SegmentationEvalConfig(
+        {'conv_padding': 'zeros'}).conv_padding == 'zeros'

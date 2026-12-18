@@ -150,9 +150,10 @@ class SegmentationEvalConfig(BaseConfig):
         super().__init__(config)
         self.use_median = config.get('use_median', False)
         self.is_pad = config.get('is_pad', False)
-        # How the convolutions pad at the edges in prediction: 'zeros' (as
-        # in training), 'reflect' or 'replicate' (see set_conv_padding).
-        self.conv_padding = config.get('conv_padding', 'zeros')
+        # How the convolutions pad at the edges in prediction: 'reflect'
+        # (default), 'replicate' or 'zeros' (as in training, which leaves
+        # detections along the image border; see set_conv_padding).
+        self.conv_padding = config.get('conv_padding', 'reflect')
         # Margin mirrored around the image before detection (detect_spots).
         # Not given or 0: none. 'auto': the receptive field of the model,
         # from keep_axials. Otherwise X, Y, Z like the other sizes, or one

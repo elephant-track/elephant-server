@@ -108,22 +108,32 @@ class GroupNorm(nn.GroupNorm):
 
     In training, this layer keeps a running average of the per-group
     variance of its input (`running_var`, saved with the model like the
-    running statistics of BatchNorm). In prediction, with `variance_floor`
-    set to alpha > 0, it divides by max(patch variance, alpha * running_var)
-    instead: a patch with less variance than training saw is no longer
-    stretched to it, while any other patch is normalised as before.
+    running statistics of BatchNorm).
 
-    It is nn.GroupNorm otherwise: in training, and in prediction while
-    `variance_floor` is 0 or no statistics have been recorded yet (a model
-    saved before this layer existed loads with none).
+    In prediction, with `variance_floor` set to a threshold t > 0, the model
+    decides once per patch, at its first GroupNorm, whether the patch holds
+    nothing but background: its variance there, summed over the groups, is
+    below t times the variance recorded in training. Only for such a patch
+    does every GroupNorm divide by max(patch variance, running_var), so the
+    noise is no longer stretched; any other patch is normalised exactly as
+    before. Flooring every patch at every layer instead lowered the
+    centre probability of cells as well, since a patch with cells but more
+    background than the training crops was damped at each layer in turn.
+
+    The decision is shared through `floor_state`, a dict the model that
+    owns this layer resets at the start of each forward (UNet does). With
+    none, or with `variance_floor` 0, or before any statistics have been
+    recorded (a model saved before this layer existed loads with none), it
+    is nn.GroupNorm.
     """
 
     def __init__(self, num_groups, num_channels, eps=1e-5, affine=True,
                  momentum=0.1):
         super().__init__(num_groups, num_channels, eps=eps, affine=affine)
         self.momentum = momentum
-        # a prediction option, not part of the model
+        # prediction options, not part of the model
         self.variance_floor = 0.0
+        self.floor_state = None
         self.register_buffer('running_var', torch.zeros(num_groups))
         self.register_buffer('num_batches_tracked',
                              torch.tensor(0, dtype=torch.long))
@@ -141,15 +151,26 @@ class GroupNorm(nn.GroupNorm):
                         var, alpha=self.momentum)
                 self.num_batches_tracked += 1
             return super().forward(x)
-        if self.variance_floor <= 0 or self.num_batches_tracked == 0:
+        state = self.floor_state
+        if (self.variance_floor <= 0 or state is None
+                or self.num_batches_tracked == 0):
             return super().forward(x)
         N, C = x.shape[:2]
         G = self.num_groups
         xg = x.reshape(N, G, -1)
-        mean = xg.mean(-1, keepdim=True)
         var = xg.var(-1, unbiased=False, keepdim=True)
-        floor = (self.variance_floor * self.running_var).to(var.dtype)
-        var = torch.maximum(var, floor.view(1, G, 1))
+        running_var = self.running_var.to(var.dtype).view(1, G, 1)
+        if 'is_background' not in state:
+            # the first GroupNorm of this forward decides for every layer
+            ratio = var.sum((1, 2)) / running_var.sum().clamp_min(self.eps)
+            state['ratio'] = ratio.detach()
+            state['is_background'] = ratio < self.variance_floor
+        is_background = state['is_background']
+        if not is_background.any():
+            return super().forward(x)
+        var = torch.where(is_background.view(N, 1, 1),
+                          torch.maximum(var, running_var), var)
+        mean = xg.mean(-1, keepdim=True)
         y = ((xg - mean) / torch.sqrt(var + self.eps)).reshape_as(x)
         if self.affine:
             shape = (1, C) + (1,) * (x.dim() - 2)
@@ -164,19 +185,21 @@ class GroupNorm(nn.GroupNorm):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
-def set_variance_floor(model, alpha=1.0):
-    """Set the variance floor of every GroupNorm of `model` (see GroupNorm).
+def set_variance_floor(model, threshold=0.1):
+    """Set the variance floor threshold of every GroupNorm of `model`.
 
-    Returns whether every GroupNorm of the model has statistics to apply it
-    with; a model trained before they were recorded has none, and is then
-    left as it was.
+    A patch whose variance at the first GroupNorm is below `threshold` times
+    the variance recorded in training is taken for background, and floored
+    at every GroupNorm (see GroupNorm); 0 turns it off. Returns whether
+    every GroupNorm of the model has statistics to apply it with; a model
+    trained before they were recorded has none, and is then left as it was.
     """
-    if alpha < 0:
-        raise ValueError(f'variance floor should be >= 0, got {alpha}')
+    if threshold < 0:
+        raise ValueError(f'variance floor should be >= 0, got {threshold}')
     has_stats = True
     for module in model.modules():
         if isinstance(module, GroupNorm):
-            module.variance_floor = float(alpha)
+            module.variance_floor = float(threshold)
             has_stats = has_stats and 0 < int(module.num_batches_tracked)
     return has_stats
 
@@ -341,6 +364,14 @@ class UNet(nn.Module):
 
     def forward(self, input, keep_axials):
         n_batches = input.shape[0]
+        if not self.training:
+            # one background decision per forward, shared by every
+            # GroupNorm (see GroupNorm); a fresh dict on every call, and on
+            # every replica under DataParallel
+            floor_state = {}
+            for module in self.modules():
+                if isinstance(module, GroupNorm):
+                    module.floor_state = floor_state
         if self.is_3d:
             z_poolings = max([int(len(ka) - ka.sum()) for ka in keep_axials])
             base_size = (2**z_poolings, 16, 16)

@@ -1209,7 +1209,7 @@ def detect_spots(
     input_size=None,
     pad_margin=None,
     conv_padding="reflect",
-    variance_floor=1.0,
+    variance_floor=0.1,
 ):
     """
     pad_margin: margin (Z, Y, X or Y, X) mirrored around the image before the
@@ -1229,9 +1229,11 @@ def detect_spots(
         default), 'replicate' or 'zeros' (as in training; see
         set_conv_padding). Another way to keep the zero padding away from
         the image edge, at no extra cost.
-    variance_floor: alpha of the GroupNorm variance floor (see
-        models.GroupNorm): a patch holding nothing but dark background is
-        no longer stretched to the contrast of a cell. 0 turns it off; a
+    variance_floor: threshold of the GroupNorm variance floor (see
+        models.GroupNorm): a patch whose variance at the first GroupNorm is
+        below this fraction of the variance seen in training is taken for
+        background, and is no longer stretched to the contrast of a cell;
+        any other patch is predicted as before. 0 turns it off; a
         model trained before the statistics were recorded is predicted
         without it until it is trained again.
     """

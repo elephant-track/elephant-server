@@ -75,6 +75,8 @@ def main():
                 config.output_prediction, None, None, config.timepoint,
                 config.tiff_input, config.memmap_dir, config.batch_size,
                 config.input_size,
+                pad_margin=config.pad_margin,
+                conv_padding=config.conv_padding,
             ))
         with open(args.spots, 'w') as f:
             json.dump({'spots': spots}, f)

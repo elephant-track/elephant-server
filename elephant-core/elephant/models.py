@@ -50,6 +50,50 @@ class Interpolate(nn.Module):
         return x
 
 
+CONV_PADDING_MODES = ('zeros', 'reflect', 'replicate')
+
+
+def set_conv_padding(model, mode='zeros'):
+    """Set how every padded convolution of `model` fills in past its input.
+
+    The models are trained with 'zeros'. At the edge of the image that
+    padding is a flat black border the model never had to get right (the
+    edges of training crops are mostly unlabelled), and it shows up as
+    detections along the image border. 'reflect' mirrors the activations
+    instead, so a layer sees a continuation of what is inside; 'replicate'
+    repeats the edge voxel. The weights are the same in every mode, so the
+    mode of a trained model can be changed for prediction.
+
+    'reflect' needs each padded axis to be longer than the padding; where an
+    axis is pooled down to a single voxel there is nothing to mirror, and
+    that layer replicates the edge instead.
+    """
+    if mode not in CONV_PADDING_MODES:
+        raise ValueError(
+            f'conv padding should be one of {CONV_PADDING_MODES}, got {mode!r}')
+    for module in model.modules():
+        if not (isinstance(module, (nn.Conv2d, nn.Conv3d)) and
+                any(0 < p for p in module.padding)):
+            continue
+        module.padding_mode = mode
+        hook = getattr(module, '_reflect_hook', None)
+        if mode == 'reflect' and hook is None:
+            module._reflect_hook = module.register_forward_pre_hook(
+                _reflect_or_replicate)
+        elif mode != 'reflect' and hook is not None:
+            hook.remove()
+            module._reflect_hook = None
+    return model
+
+
+def _reflect_or_replicate(module, args):
+    size = args[0].shape[2:]
+    module.padding_mode = (
+        'reflect' if all(p < s for p, s in zip(module.padding, size))
+        else 'replicate'
+    )
+
+
 class UNet(nn.Module):
     """ UNet 2D/3D implementation
     Arguments:
@@ -158,6 +202,43 @@ class UNet(nn.Module):
                 nn.init.kaiming_normal_(m.weight.data, mode='fan_in')
                 if m.bias is not None:
                     m.bias.data.zero_()
+
+    @staticmethod
+    def receptive_field_radius(keep_axials=(True,) * 4, is_3d=True):
+        """How far, in voxels, an output voxel reaches into the input.
+
+        Returns the radius along each axis ((Z, Y, X) or (Y, X)) over which
+        the convolutions, poolings and upsamplings combine input voxels, so
+        it is also how far the zero padding at the edge of a patch reaches
+        in. GroupNorm is left out: its statistics span the whole patch.
+
+        Level l of the 4 levels works at a voxel scale s_l (s_0 = 1,
+        s_{l+1} = f_l * s_l, with a pooling factor f_l of 2, or of 1 along
+        Z where keep_axials[l] is True). Each level has two 3-voxel
+        convolutions in the encoder and two in the decoder, the base has two
+        at s_4, and a pooling and the matching upsampling add up to
+        (f_l - 1) * s_l on the far side:
+
+            r = 4 * sum(s_l) + 2 * s_4 + sum((f_l - 1) * s_l)
+
+        This is the worst case over the positions of a voxel relative to the
+        pooling grid; measured on the model it is exact (107 in Y and X, 18
+        in Z when no level pools Z).
+        """
+        depth = 4  # as in __init__
+
+        def radius(factors):
+            scales = [1]
+            for f in factors:
+                scales.append(scales[-1] * f)
+            return (4 * sum(scales[:depth]) + 2 * scales[depth]
+                    + sum((f - 1) * s for f, s in zip(factors, scales)))
+
+        r_xy = radius((2,) * depth)
+        if not is_3d:
+            return (r_xy, r_xy)
+        r_z = radius(tuple(1 if keep else 2 for keep in keep_axials[:depth]))
+        return (r_z, r_xy, r_xy)
 
     def _conform(self, input, base_size):
         self.org_size = input.size()[-self.n_dims:]

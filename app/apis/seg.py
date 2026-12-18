@@ -197,6 +197,8 @@ def detect_spots_task(
     memmap_dir=None,
     batch_size=1,
     input_size=None,
+    pad_margin=None,
+    conv_padding="zeros",
 ):
     """
     Detect spots at the specified timepoint.
@@ -234,6 +236,8 @@ def detect_spots_task(
         memmap_dir,
         batch_size,
         tuple(input_size),
+        pad_margin=pad_margin,
+        conv_padding=conv_padding,
     )
 
 
@@ -452,6 +456,8 @@ class Predict(Resource):
                 config.memmap_dir,
                 config.batch_size,
                 config.input_size,
+                pad_margin=config.pad_margin,
+                conv_padding=config.conv_padding,
             )
             while not async_result.ready():
                 if redis_client is not None and get_state() == TrainState.IDLE.value:

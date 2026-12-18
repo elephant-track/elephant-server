@@ -99,6 +99,7 @@ def main():
                     config.input_size,
                     pad_margin=config.pad_margin,
                     conv_padding=config.conv_padding,
+                    variance_floor=config.variance_floor,
                 )
         print("End detection.")
         print("Start export...")

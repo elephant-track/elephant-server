@@ -107,3 +107,19 @@ def test_prediction_reflects_at_the_edges_by_default():
     assert SegmentationEvalConfig({}).conv_padding == 'reflect'
     assert SegmentationEvalConfig(
         {'conv_padding': 'zeros'}).conv_padding == 'zeros'
+
+
+def test_prediction_floors_the_group_norm_variance_by_default():
+    from elephant.config import SegmentationEvalConfig
+    assert SegmentationEvalConfig({}).variance_floor == 1.0
+    assert SegmentationEvalConfig({'variance_floor': 0}).variance_floor == 0
+
+
+def test_detect_spots_with_the_variance_floor(model_path, tiff_input,
+                                              tmp_path):
+    # the fixture model was never trained: no statistics, no floor applied
+    spots = detect_spots(
+        'cpu', model_path, scales=[1., 1., 1.], tiff_input=tiff_input,
+        timepoint=0, p_thresh=0.0, variance_floor=1.0,
+    )
+    assert isinstance(spots, list)

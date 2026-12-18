@@ -94,6 +94,93 @@ def _reflect_or_replicate(module, args):
     )
 
 
+class GroupNorm(nn.GroupNorm):
+    """GroupNorm that keeps a dark patch from being stretched in prediction.
+
+    GroupNorm divides by the standard deviation of each group over the whole
+    patch. On a patch that holds nothing but dark background, that deviation
+    is a fraction of what the model saw in training (training crops are
+    centred on annotated spots), so the background noise is stretched to the
+    contrast of a cell, and the stretch is carried through every later
+    layer. In prediction this came out as detections all over patches that
+    contained only dark background, which went away when the patch was made
+    large enough to take in something bright.
+
+    In training, this layer keeps a running average of the per-group
+    variance of its input (`running_var`, saved with the model like the
+    running statistics of BatchNorm). In prediction, with `variance_floor`
+    set to alpha > 0, it divides by max(patch variance, alpha * running_var)
+    instead: a patch with less variance than training saw is no longer
+    stretched to it, while any other patch is normalised as before.
+
+    It is nn.GroupNorm otherwise: in training, and in prediction while
+    `variance_floor` is 0 or no statistics have been recorded yet (a model
+    saved before this layer existed loads with none).
+    """
+
+    def __init__(self, num_groups, num_channels, eps=1e-5, affine=True,
+                 momentum=0.1):
+        super().__init__(num_groups, num_channels, eps=eps, affine=affine)
+        self.momentum = momentum
+        # a prediction option, not part of the model
+        self.variance_floor = 0.0
+        self.register_buffer('running_var', torch.zeros(num_groups))
+        self.register_buffer('num_batches_tracked',
+                             torch.tensor(0, dtype=torch.long))
+
+    def forward(self, x):
+        if self.training:
+            with torch.no_grad():
+                var = x.detach().float().reshape(
+                    x.shape[0], self.num_groups, -1
+                ).var(-1, unbiased=False).mean(0)
+                if self.num_batches_tracked == 0:
+                    self.running_var.copy_(var)
+                else:
+                    self.running_var.mul_(1 - self.momentum).add_(
+                        var, alpha=self.momentum)
+                self.num_batches_tracked += 1
+            return super().forward(x)
+        if self.variance_floor <= 0 or self.num_batches_tracked == 0:
+            return super().forward(x)
+        N, C = x.shape[:2]
+        G = self.num_groups
+        xg = x.reshape(N, G, -1)
+        mean = xg.mean(-1, keepdim=True)
+        var = xg.var(-1, unbiased=False, keepdim=True)
+        floor = (self.variance_floor * self.running_var).to(var.dtype)
+        var = torch.maximum(var, floor.view(1, G, 1))
+        y = ((xg - mean) / torch.sqrt(var + self.eps)).reshape_as(x)
+        if self.affine:
+            shape = (1, C) + (1,) * (x.dim() - 2)
+            y = y * self.weight.view(shape) + self.bias.view(shape)
+        return y
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # models saved before the statistics existed: load with none
+        for name in ('running_var', 'num_batches_tracked'):
+            if prefix + name not in state_dict:
+                state_dict[prefix + name] = getattr(self, name).clone()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+def set_variance_floor(model, alpha=1.0):
+    """Set the variance floor of every GroupNorm of `model` (see GroupNorm).
+
+    Returns whether every GroupNorm of the model has statistics to apply it
+    with; a model trained before they were recorded has none, and is then
+    left as it was.
+    """
+    if alpha < 0:
+        raise ValueError(f'variance floor should be >= 0, got {alpha}')
+    has_stats = True
+    for module in model.modules():
+        if isinstance(module, GroupNorm):
+            module.variance_floor = float(alpha)
+            has_stats = has_stats and 0 < int(module.num_batches_tracked)
+    return has_stats
+
+
 class UNet(nn.Module):
     """ UNet 2D/3D implementation
     Arguments:
@@ -117,10 +204,10 @@ class UNet(nn.Module):
         return nn.Sequential(
             self.conv(in_channels, out_channels, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.GroupNorm(n_groups, out_channels),
+            GroupNorm(n_groups, out_channels),
             self.conv(out_channels, out_channels, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.GroupNorm(n_groups, out_channels),
+            GroupNorm(n_groups, out_channels),
         )
 
     def _encoder_block(self, in_channels, out_channels):
@@ -361,11 +448,11 @@ class ResBlock(nn.Module):
         self.conv1 = self.conv(in_channels, out_channels,
                                kernel_size=3, padding=1, stride=stride)
         self.relu = nn.ReLU()
-        self.norm1 = nn.GroupNorm(n_groups, out_channels)
+        self.norm1 = GroupNorm(n_groups, out_channels)
         self.conv2 = self.conv(out_channels, out_channels,
                                kernel_size=3, padding=1)
         self.activation = activation
-        self.norm2 = nn.GroupNorm(n_groups, out_channels)
+        self.norm2 = GroupNorm(n_groups, out_channels)
 
     def forward(self, x):
         return self.norm2(self.activation(

@@ -199,6 +199,7 @@ def detect_spots_task(
     input_size=None,
     pad_margin=None,
     conv_padding="reflect",
+    variance_floor=1.0,
 ):
     """
     Detect spots at the specified timepoint.
@@ -238,6 +239,7 @@ def detect_spots_task(
         tuple(input_size),
         pad_margin=pad_margin,
         conv_padding=conv_padding,
+        variance_floor=variance_floor,
     )
 
 
@@ -465,6 +467,7 @@ class Predict(Resource):
                 config.input_size,
                 pad_margin=config.pad_margin,
                 conv_padding=config.conv_padding,
+                variance_floor=config.variance_floor,
             )
             while not async_result.ready():
                 if redis_client is not None and get_state() == TrainState.IDLE.value:

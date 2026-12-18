@@ -154,10 +154,11 @@ class SegmentationEvalConfig(BaseConfig):
         # (default), 'replicate' or 'zeros' (as in training, which leaves
         # detections along the image border; see set_conv_padding).
         self.conv_padding = config.get('conv_padding', 'reflect')
-        # alpha of the GroupNorm variance floor in prediction (see
-        # models.GroupNorm): divide by max(patch variance, alpha * the
-        # variance seen in training). 0 turns it off.
-        self.variance_floor = float(config.get('variance_floor', 1.0))
+        # GroupNorm variance floor in prediction (see models.GroupNorm): a
+        # patch whose variance at the first GroupNorm is below this
+        # fraction of the variance seen in training is taken for background
+        # and is no longer stretched. 0 turns it off.
+        self.variance_floor = float(config.get('variance_floor', 0.1))
         # Margin mirrored around the image before detection (detect_spots).
         # Not given or 0: none. 'auto': the receptive field of the model,
         # from keep_axials. Otherwise X, Y, Z like the other sizes, or one

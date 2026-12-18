@@ -439,10 +439,13 @@ def test_group_norm_is_plain_group_norm_without_a_floor():
     x = torch.randn(2, 16, 8, 8)
     assert torch.allclose(gn(x), plain(x))          # training
     gn.eval()
+    gn.floor_state = {}
     assert torch.allclose(gn(x), plain(x))          # no floor set
     gn.variance_floor = 1.0
+    gn.floor_state = None                            # no model to decide
+    assert torch.allclose(gn(x), plain(x))
     gn2 = GroupNorm(4, 16).eval()                    # floor, but no stats
-    gn2.variance_floor = 1.0
+    gn2.variance_floor, gn2.floor_state = 1.0, {}
     assert torch.allclose(gn2(x), torch.nn.GroupNorm(4, 16)(x))
 
 
@@ -463,20 +466,69 @@ def test_group_norm_records_the_variance_seen_in_training():
     assert int(gn.num_batches_tracked) == 2
 
 
-def test_group_norm_floor_stops_stretching_a_flat_patch():
+def _trained_norms(n=3):
     torch.manual_seed(0)
-    gn = GroupNorm(4, 16)
-    bright = torch.randn(1, 16, 32, 32)
-    gn(bright)                                       # training statistics
-    gn.eval()
-    gn.variance_floor = 1.0
-    plain = _plain_copy(gn)
-    # a patch with the variance seen in training is normalised as before
-    assert torch.allclose(gn(bright), plain(bright), atol=1e-5)
-    # a nearly flat patch is no longer stretched to unit variance
+    norms = [GroupNorm(4, 16) for _ in range(n)]
+    for gn in norms:
+        gn(torch.randn(1, 16, 32, 32))               # training statistics
+        gn.eval()
+        gn.variance_floor = 0.1
+    return norms
+
+
+def _run(norms, x):
+    state = {}
+    outs = []
+    for gn in norms:
+        gn.floor_state = state
+        outs.append(gn(x))
+    return outs, state
+
+
+def test_the_first_group_norm_decides_for_every_layer():
+    norms = _trained_norms()
+    plain = [_plain_copy(gn) for gn in norms]
+    # a patch with the variance seen in training: plain at every layer
+    bright = torch.randn(2, 16, 32, 32)
+    outs, state = _run(norms, bright)
+    assert not state['is_background'].any()
+    for gn, out in zip(plain, outs):
+        assert torch.allclose(out, gn(bright))
+    # a nearly flat patch: background, floored at every layer, even where a
+    # later layer alone would not have called it background
     dark = 0.01 * torch.randn(1, 16, 32, 32)
-    assert 0.9 < plain(dark).std() < 1.1
-    assert gn(dark).std() < 0.05
+    outs, state = _run(norms, dark)
+    assert state['is_background'].tolist() == [True]
+    assert 0.9 < plain[0](dark).std() < 1.1
+    assert all(out.std() < 0.05 for out in outs)
+    norms[1].floor_state = {'is_background': torch.tensor([True])}
+    assert norms[1](bright[:1]).std().item() == pytest.approx(
+        plain[1](bright[:1]).std().item(), rel=0.2)
+
+
+def test_the_decision_is_made_per_patch_of_a_batch():
+    norms = _trained_norms(1)
+    x = torch.cat([torch.randn(1, 16, 32, 32), 0.01 * torch.randn(1, 16, 32, 32)])
+    (out,), state = _run(norms, x)
+    assert state['is_background'].tolist() == [False, True]
+    assert torch.allclose(out[:1], _plain_copy(norms[0])(x[:1]), atol=1e-5)
+    assert out[1].std() < 0.05
+
+
+def test_unet_resets_the_decision_on_every_forward():
+    model = UNet.three_class_segmentation(is_3d=False)
+    keep = torch.tensor([[True] * 4])
+    model(torch.rand(1, 1, 32, 32), keep)            # training statistics
+    model.eval()
+    set_variance_floor(model, 0.1)
+    norms = [m for m in model.modules() if isinstance(m, GroupNorm)]
+    with torch.no_grad():
+        # nearly flat (and near 0, so the zero padding adds no edge)
+        model(1e-4 * torch.rand(1, 1, 32, 32), keep)
+        assert norms[0].floor_state['is_background'].tolist() == [True]
+        assert all(n.floor_state is norms[0].floor_state for n in norms)
+        model(torch.rand(1, 1, 32, 32), keep)
+        assert norms[0].floor_state['is_background'].tolist() == [False]
 
 
 def test_a_model_saved_without_statistics_still_loads():
@@ -484,13 +536,13 @@ def test_a_model_saved_without_statistics_still_loads():
     for k in [k for k in old if k.endswith(('running_var', 'num_batches_tracked'))]:
         del old[k]
     model = UNet.three_class_segmentation(state_dict=old, is_eval=True)
-    assert not set_variance_floor(model, 1.0)
+    assert not set_variance_floor(model, 0.1)
     trained = UNet.three_class_segmentation()
     trained(torch.rand(1, 1, 16, 32, 32), torch.tensor([[True] * 4]))
     assert set_variance_floor(
-        UNet.three_class_segmentation(state_dict=trained.state_dict()), 1.0)
+        UNet.three_class_segmentation(state_dict=trained.state_dict()), 0.1)
 
 
-def test_set_variance_floor_rejects_a_negative_alpha():
+def test_set_variance_floor_rejects_a_negative_threshold():
     with pytest.raises(ValueError):
         set_variance_floor(UNet.three_class_segmentation(), -1)

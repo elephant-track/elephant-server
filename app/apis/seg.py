@@ -199,7 +199,7 @@ def detect_spots_task(
     input_size=None,
     pad_margin=None,
     conv_padding="reflect",
-    variance_floor=1.0,
+    variance_floor=0.1,
 ):
     """
     Detect spots at the specified timepoint.

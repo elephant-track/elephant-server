@@ -240,3 +240,49 @@ def test_reading_once_does_not_change_the_items(tmp_path, monkeypatch):
 
     for (x0, y0), (x1, y1) in zip(items(True), items(False)):
         assert torch.equal(x0, x1) and torch.equal(y0, y1)
+
+
+def test_crop_origin_keeps_the_crop_inside_the_image():
+    """A centre outside the image used to raise "empty range for
+    randrange()": the lowest origin covering it was above the highest origin
+    that keeps the crop in the image."""
+    from elephant.datasets import _crop_origin
+
+    for centre in (-10, 0, 31, 63, 199):
+        for crop, size in ((32, 64), (64, 64), (1, 64)):
+            origin = _crop_origin(centre, crop, size)
+            assert 0 <= origin
+            assert origin + crop <= size
+
+
+def test_an_out_of_image_centroid_does_not_break_an_item(tmp_path,
+                                                         monkeypatch):
+    """A spot annotated past the border, or scaled by a voxel size that does
+    not match the image, leaves an index pool entry outside the image: the
+    label is clipped to the image shape, the centroid written to
+    'label.indices.*' is not. Crops are centred on those entries, and one
+    outside the image crashed the training run.
+    """
+    import elephant.datasets as ds
+
+    monkeypatch.setattr(ds, 'RUN_ON_FLASK', True)
+    rng = np.random.default_rng(0)
+    zi = tmp_path / 'ds' / 'imgs.zarr'
+    zl = tmp_path / 'ds' / 'seg_labels.zarr'
+    imgs = zarr.open(str(zi), mode='w', shape=(1, 64, 64),
+                     dtype='float32', chunks=(1, 64, 64))
+    imgs[:] = rng.random((1, 64, 64), dtype='float32')
+    labels = zarr.open(str(zl), mode='w', shape=(1, 64, 64),
+                       dtype='uint8', chunks=(1, 64, 64))
+    label = np.zeros((64, 64), dtype='uint8')
+    label[60:64, 20:24] = 2  # what is left of a spot centred past the border
+    labels[0] = label
+    labels.attrs['label.indices.0'] = [[135, 21]]  # 72 rows past the image
+    labels.attrs['updated'] = True
+    # crop_size == img_size on the first axis, as a rotated crop also becomes
+    dataset = ds.SegmentationDatasetZarr(
+        str(zi), str(zl), [0], (64, 64), (64, 32), 2, (False,) * 4,
+        scale_factor_base=0, memmap_dir=str(tmp_path / 'memmap'))
+    (x, _), y = dataset[0]
+    assert tuple(x.shape) == (1, 64, 32)
+    assert tuple(y.shape) == (64, 32)

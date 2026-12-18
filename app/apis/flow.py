@@ -216,7 +216,15 @@ def _update_flow_labels(
                 return make_response(jsonify({"completed": False}))
             centroid = np.array(spot["pos"][::-1])
             centroid = centroid[-n_dims:]
-            centroids.append((centroid / scales).astype(int).tolist())
+            # See _update_seg_labels: a centroid outside the image breaks the
+            # crop origin drawn from the index pool.
+            centroids.append(
+                np.clip(
+                    (centroid / scales).astype(int),
+                    0,
+                    np.array(label.shape[-n_dims:]) - 1,
+                ).tolist()
+            )
             covariance = np.array(spot["covariance"][::-1]).reshape(3, 3)
             covariance = covariance[-n_dims:, -n_dims:]
             radii, rotation = np.linalg.eigh(covariance)

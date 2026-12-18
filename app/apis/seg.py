@@ -284,7 +284,14 @@ def _update_seg_labels(
             cnt[spot["tag"]] += 1
             centroid = np.array(spot["pos"][::-1])
             centroid = centroid[-n_dims:]
-            centroids.append((centroid / scales).astype(int).tolist())
+            # The index pool centres training crops, so a centroid has to be
+            # a position in the image. The drawn label is clipped to the image
+            # shape while the centroid is not, so clip it here as well.
+            centroids.append(
+                np.clip(
+                    (centroid / scales).astype(int), 0, np.array(img_shape) - 1
+                ).tolist()
+            )
             covariance = np.array(spot["covariance"][::-1]).reshape(3, 3)
             covariance = covariance[-n_dims:, -n_dims:]
             radii, rotation = np.linalg.eigh(covariance)

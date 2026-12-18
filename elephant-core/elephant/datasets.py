@@ -75,6 +75,28 @@ def _load_image(img, use_median=False, img_size=None):
     return img
 
 
+def _crop_origin(centre, crop_size, img_size):
+    """A random origin for a crop of `crop_size` that covers `centre`.
+
+    `centre` comes from the frame's index pool, which holds spot centroids in
+    the input image's own coordinates (`label.indices.*`, written by the
+    label update). A centroid can fall outside the image: the drawn label is
+    clipped to the image shape, the centroid is not, so a spot annotated past
+    the border, or one placed by a voxel size that does not match the image,
+    leaves an index beyond the last pixel. The lowest origin that still covers
+    such a centre is then higher than the highest origin that keeps the crop
+    inside the image, and randint() raised
+    "ValueError: empty range for randrange()". Clip the centre into the image
+    instead, which puts the crop at the border nearest the spot.
+    """
+    centre = min(max(int(centre), 0), img_size - 1)
+    lo = max(0, centre - (crop_size - 1))
+    hi = min(img_size - crop_size, centre)
+    # crop_size <= img_size everywhere above, which makes lo <= hi; keep the
+    # call well-formed even if a caller ever passes a larger crop.
+    return randint(min(lo, hi), hi)
+
+
 # The naming scheme of the image cache files (_get_memmap_or_load). Raise it
 # whenever what a cache file holds changes, so files written before are not
 # read back as if they held the new thing.
@@ -361,13 +383,9 @@ class SegmentationDatasetBase(du.Dataset):
             else:
                 base_index = index_pool[randrange(len(index_pool))]
                 origins = [
-                    randint(
-                        max(0,
-                            (int(base_index[i] * self.resize_factor[i]) -
-                             (item_crop_size[i] - 1))),
-                        min((img_input.shape[i] - item_crop_size[i]),
-                            int(base_index[i] * self.resize_factor[i]))
-                    )
+                    _crop_origin(base_index[i] * self.resize_factor[i],
+                                 item_crop_size[i],
+                                 img_input.shape[i])
                     for i in range(self.n_dims)
                 ]
             slices = tuple(
@@ -1038,13 +1056,9 @@ class FlowDatasetZarr(du.Dataset):
                 self.index_pools[i_frame] = index_pool
             base_index = index_pool[randrange(len(index_pool))]
             origins = [
-                randint(
-                    max(0,
-                        (int(base_index[i] * resize_factor[i]) -
-                         (item_crop_size[i] - 1))),
-                    min((img_input.shape[1+i] - item_crop_size[i]),
-                        int(base_index[i] * resize_factor[i]))
-                )
+                _crop_origin(base_index[i] * resize_factor[i],
+                             item_crop_size[i],
+                             img_input.shape[1 + i])
                 for i in range(self.n_dims)
             ]
             slices = (slice(None),) + tuple(

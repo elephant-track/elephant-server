@@ -54,6 +54,8 @@ def main():
         config.r_min, config.r_max, config.output_prediction,
         config.zpath_input, config.zpath_seg_output, config.timepoint,
         None, config.memmap_dir, config.batch_size, config.input_size,
+        pad_margin=config.pad_margin,
+        conv_padding=config.conv_padding,
     )
 
 

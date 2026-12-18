@@ -66,6 +66,7 @@ from elephant.losses import FlowLoss
 from elephant.losses import SegmentationLoss
 from elephant.models import FlowResNet
 from elephant.models import UNet
+from elephant.models import set_conv_padding
 from elephant.redis_util import get_state
 from elephant.redis_util import redis_client
 from elephant.redis_util import REDIS_KEY_LR
@@ -74,6 +75,7 @@ from elephant.redis_util import REDIS_KEY_TIMEPOINT
 from elephant.redis_util import TrainState
 from elephant.util import get_device
 from elephant.util import normalize_zero_one
+from elephant.util import reflect_pad
 from elephant.util import to_fancy_index
 from elephant.util.ellipse import ellipse
 from elephant.util.ellipsoid import ellipsoid
@@ -1145,6 +1147,40 @@ def _find_and_push_spots(
     logger().info(f"{len(spots)} detections kept")
 
 
+def _pad_for_prediction(img, pad_margin, use_2d=False, memmap_dir=None):
+    """Mirror `pad_margin` around `img` (see detect_spots).
+
+    Returns the padded image and the slices that take the original region
+    back out of it (or of a prediction made on it). With use_2d the slices
+    are predicted one by one, so Z gets no margin.
+    """
+    if pad_margin is None:
+        pad_margin = (0,) * img.ndim
+    pad_margin = tuple(pad_margin)
+    if len(pad_margin) != img.ndim:
+        raise ValueError(
+            f"pad_margin {pad_margin} does not match an image of shape "
+            f"{img.shape}"
+        )
+    margins = [max(0, int(m)) for m in pad_margin]
+    if use_2d and img.ndim == 3:
+        margins[0] = 0
+    unpad = tuple(slice(m, m + n) for m, n in zip(margins, img.shape))
+    if not any(margins):
+        return img, unpad
+    shape = tuple(n + 2 * m for m, n in zip(margins, img.shape))
+    out = None
+    if memmap_dir:
+        # named _prediction* so detect_spots removes it with the others
+        out = np.memmap(
+            str(Path(memmap_dir) / "_prediction_input.dat"),
+            dtype=img.dtype,
+            mode="w+",
+            shape=shape,
+        )
+    return reflect_pad(img, margins, out=out), unpad
+
+
 def detect_spots(
     device,
     model_path,
@@ -1170,7 +1206,28 @@ def detect_spots(
     memmap_dir=None,
     batch_size=1,
     input_size=None,
+    pad_margin=None,
+    conv_padding="zeros",
 ):
+    """
+    pad_margin: margin (Z, Y, X or Y, X) mirrored around the image before the
+        prediction and cut off after it. The convolutions zero-pad at the
+        edge of every patch, and the model only ever learns what lies inside
+        its training crops, whose edges are mostly unlabelled. Inside the
+        image, the edges of neighbouring patches overlap and are blended
+        away; at the edge of the image nothing covers them, and the
+        artefacts there came out as detections lined up along the image
+        border, whatever the model was trained on. With the margin the edge
+        of the image is no longer an edge for the model. 'auto' uses the
+        receptive field of the model along each axis
+        (UNet.receptive_field_radius, which follows keep_axials), so no
+        voxel of the image reaches the zero padding; None or zeros turn it
+        off. It costs the prediction of the margin.
+    conv_padding: how the convolutions pad at the edges, 'zeros' (as in
+        training), 'reflect' or 'replicate' (see set_conv_padding). Another
+        way to keep the zero padding away from the image edge, at no extra
+        cost.
+    """
     use_median = use_median and is_3d
     n_dims = 2 + is_3d
     resize_factor = [
@@ -1248,6 +1305,13 @@ def detect_spots(
             scales=scales,
             cache_maxbytes=cache_maxbytes,
         )
+        for model in models:
+            set_conv_padding(model, conv_padding)
+        if pad_margin == "auto":
+            pad_margin = UNet.receptive_field_radius(keep_axials, is_3d)
+        img_input, unpad = _pad_for_prediction(
+            img_input, pad_margin, use_2d, memmap_dir
+        )
         if len(img_input.shape) == 3 and use_2d:
             prediction = np.swapaxes(
                 np.array(
@@ -1277,6 +1341,8 @@ def detect_spots(
                 batch_size=batch_size,
                 memmap_dir=memmap_dir,
             )
+        # cut the mirrored margin off again
+        prediction = prediction[(slice(None),) + unpad]
 
         # calculate spots
         spots = []

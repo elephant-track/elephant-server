@@ -97,6 +97,8 @@ def main():
                     None,
                     config.batch_size,
                     config.input_size,
+                    pad_margin=config.pad_margin,
+                    conv_padding=config.conv_padding,
                 )
         print("End detection.")
         print("Start export...")

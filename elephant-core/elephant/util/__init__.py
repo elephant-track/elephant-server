@@ -75,6 +75,71 @@ def normalize_zero_one(data):
     return data
 
 
+def reflect_pad(data, margins, out=None):
+    """Pad `data` by mirroring it at its edges, like np.pad(mode='reflect').
+
+    Unlike np.pad, the result can be written into a preallocated array (for
+    example a np.memmap), so a large volume need not be held twice in memory.
+    A margin longer than the axis is filled by mirroring repeatedly, as
+    np.pad does.
+
+    Parameters
+    ----------
+    data : ndarray
+        Array to pad.
+    margins : sequence of int
+        Margin added on both sides of each axis.
+    out : ndarray, optional
+        Array of the padded shape to write into. Allocated if not given.
+
+    Returns
+    -------
+    out : ndarray
+        The padded array.
+    """
+    margins = tuple(int(m) for m in margins)
+    if len(margins) != data.ndim:
+        raise ValueError(f'{len(margins)} margins for {data.ndim} axes')
+    if any(m < 0 for m in margins):
+        raise ValueError(f'negative margin in {margins}')
+    shape = tuple(n + 2 * m for m, n in zip(margins, data.shape))
+    if out is None:
+        out = np.empty(shape, dtype=data.dtype)
+    elif out.shape != shape:
+        raise ValueError(f'out has shape {out.shape}, expected {shape}')
+    center = tuple(slice(m, m + n) for m, n in zip(margins, data.shape))
+    out[center] = data
+    # Pad one axis at a time. Along the axes padded already, whole lines are
+    # mirrored (so the corners get filled); along the others, only the data.
+    for axis, (m, n) in enumerate(zip(margins, data.shape)):
+        if m == 0:
+            continue
+
+        def at(s):
+            return tuple(
+                s if a == axis else (slice(None) if a < axis else center[a])
+                for a in range(data.ndim)
+            )
+        if n == 1:
+            out[at(slice(None))] = out[at(slice(m, m + 1))]
+            continue
+        # [lo, hi) is filled so far; mirror it at both ends, excluding the
+        # end voxel: out[lo - k] = out[lo + k], out[hi - 1 + k] = out[hi - 1 - k]
+        lo, hi, size = m, m + n, n + 2 * m
+        while 0 < lo or hi < size:
+            k_lo = min(lo, hi - lo - 1)
+            k_hi = min(size - hi, hi - lo - 1)
+            if k_lo:
+                out[at(slice(lo - k_lo, lo))] = out[at(slice(lo + k_lo, lo, -1))]
+            if k_hi:
+                stop = hi - 2 - k_hi
+                out[at(slice(hi, hi + k_hi))] = out[
+                    at(slice(hi - 2, stop if 0 <= stop else None, -1))
+                ]
+            lo, hi = lo - k_lo, hi + k_hi
+    return out
+
+
 def get_device():
     """check if we have a gpu"""
     if torch.cuda.is_available():

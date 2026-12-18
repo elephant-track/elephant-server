@@ -24,10 +24,12 @@
 # ==============================================================================
 """Test models."""
 
+import pytest
 import torch
 
 from elephant.models import FlowResNet
 from elephant.models import UNet
+from elephant.models import set_conv_padding
 
 
 def weight_init(m):
@@ -338,3 +340,83 @@ def test_three_dimensional_flow():
              [-0.42390147, -0.54549336, -0.7307426,  -0.66375196, -0.2771961]]
         ]]])
     assert torch.allclose(y, expected, rtol=1e-4)
+
+
+def _measured_reach(keep_axials, is_3d, shape, axis, offsets):
+    """Farthest input voxel along `axis` that a centre output voxel depends
+    on, worst case over `offsets` of the centre against the pooling grid.
+
+    GroupNorm (whose statistics span the whole patch) and ReLU (which can
+    cut paths) are replaced by Identity, leaving the local operations.
+    """
+    torch.manual_seed(0)
+    model = UNet.three_class_segmentation(is_3d=is_3d)
+    for module in list(model.modules()):
+        for name, child in list(module.named_children()):
+            if isinstance(child, (torch.nn.GroupNorm, torch.nn.ReLU)):
+                setattr(module, name, torch.nn.Identity())
+    model.double().eval()
+    reach = 0
+    for offset in offsets:
+        x = torch.randn((1, 1) + shape, dtype=torch.float64,
+                        requires_grad=True)
+        centre = [s // 2 for s in shape]
+        centre[axis] += offset
+        model(x, torch.tensor([keep_axials]))[(0, 0) + tuple(centre)].backward()
+        idx = (x.grad[0, 0].abs() > 0).nonzero()[:, axis]
+        reach = max(reach, centre[axis] - idx.min().item(),
+                    idx.max().item() - centre[axis])
+    return reach
+
+
+def test_receptive_field_radius_matches_the_model():
+    r_y = UNet.receptive_field_radius(is_3d=False)[0]
+    assert r_y == _measured_reach([True] * 4, False, (320, 32), 0, range(16))
+    for keep_axials in ([True] * 4, [True, False, False, False]):
+        r_z = UNet.receptive_field_radius(keep_axials)[0]
+        assert r_z == _measured_reach(keep_axials, True, (160, 16, 16), 0,
+                                      range(8))
+
+
+def test_receptive_field_radius_follows_keep_axials():
+    assert UNet.receptive_field_radius([True] * 4) == (18, 107, 107)
+    # pooling Z at every level makes it isotropic
+    assert UNet.receptive_field_radius([False] * 4) == (107, 107, 107)
+    assert UNet.receptive_field_radius(is_3d=False) == (107, 107)
+
+
+def _predict(model, x, keep_axials):
+    with torch.no_grad():
+        return model(x, torch.tensor([keep_axials]))
+
+
+def test_set_conv_padding_changes_only_the_edges_and_can_be_undone():
+    torch.manual_seed(0)
+    model = UNet.three_class_segmentation(is_eval=True, is_3d=False)
+    x = torch.rand(1, 1, 256, 256)
+    zeros = _predict(model, x, [True] * 4)
+    set_conv_padding(model, 'reflect')
+    reflect = _predict(model, x, [True] * 4)
+    diff = (zeros - reflect).abs()[0].amax(0)
+    assert 0 < diff.max()
+    # GroupNorm statistics span the whole input, so the centre moves a
+    # little too, but far less than the edge
+    assert diff[96:160, 96:160].mean() < diff[:8].mean() / 2
+    set_conv_padding(model, 'zeros')
+    assert torch.equal(_predict(model, x, [True] * 4), zeros)
+
+
+def test_set_conv_padding_reflect_where_an_axis_is_pooled_to_one_voxel():
+    torch.manual_seed(0)
+    model = UNet.three_class_segmentation(is_eval=True)
+    set_conv_padding(model, 'reflect')
+    # Z is pooled at every level: 16 slices become 1 at the base, where
+    # reflect has nothing to mirror and the layer replicates instead
+    y = _predict(model, torch.rand(1, 1, 16, 32, 32), [False] * 4)
+    assert y.shape == (1, 3, 16, 32, 32)
+    assert torch.isfinite(y).all()
+
+
+def test_set_conv_padding_rejects_an_unknown_mode():
+    with pytest.raises(ValueError):
+        set_conv_padding(UNet.three_class_segmentation(), 'circle')

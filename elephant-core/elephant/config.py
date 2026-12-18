@@ -150,6 +150,21 @@ class SegmentationEvalConfig(BaseConfig):
         super().__init__(config)
         self.use_median = config.get('use_median', False)
         self.is_pad = config.get('is_pad', False)
+        # How the convolutions pad at the edges in prediction: 'zeros' (as
+        # in training), 'reflect' or 'replicate' (see set_conv_padding).
+        self.conv_padding = config.get('conv_padding', 'zeros')
+        # Margin mirrored around the image before detection (detect_spots).
+        # Not given or 0: none. 'auto': the receptive field of the model,
+        # from keep_axials. Otherwise X, Y, Z like the other sizes, or one
+        # number for every axis.
+        pad_margin = config.get('pad_margin')
+        if pad_margin is not None and pad_margin != 'auto':
+            if isinstance(pad_margin, (int, float)):
+                pad_margin = (pad_margin,) * 3
+            pad_margin = tuple(int(m) for m in pad_margin)[::-1]
+            if not self.is_3d:
+                pad_margin = pad_margin[-2:]
+        self.pad_margin = pad_margin
         self.c_ratio = config.get('c_ratio', 0.4)
         self.p_thresh = config.get('p_thresh', 0.5)
         self.r_min = config.get('r_min', 0)
